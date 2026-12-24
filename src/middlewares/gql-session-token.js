@@ -107,13 +107,12 @@ mutation {
       const { data, errors: gqlErrors } = apiRes.data
 
       if (gqlErrors) {
+        // Do not attach `gqlErrors`: the mutation above holds the
+        // credentials, and GraphQL errors may quote the document.
         const annotatingError = errors.helpers.wrap(
           new Error('Errors occured while requesting Israfel GQL.'),
           'GraphQLError',
-          'Errors returned in `authenticateuserWithPassword` mutation',
-          {
-            gqlErrors,
-          }
+          'Errors returned in `authenticateuserWithPassword` mutation'
         )
         throw annotatingError
       }

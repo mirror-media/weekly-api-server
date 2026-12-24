@@ -7,6 +7,8 @@ import { after, before, beforeEach, describe, it } from 'node:test'
 import jwt from 'jsonwebtoken'
 import { createApp } from '../src/app'
 import { createContentGQLSessionTokenMw } from '../src/middlewares/gql-session-token'
+import { queryMemberInfo } from '../src/middlewares/member-info'
+import errors from '@twreporter/errors'
 
 const jwtSecret = 'test-secret'
 const internalApiKey = 'test-internal-key'
@@ -33,6 +35,7 @@ const state = {
   contentLoginMode: 'ok',
   israfelLoginMode: 'ok',
   loginDelayMs: 0,
+  memberInfoMode: 'ok',
 }
 const contentLogins = []
 const israfelLogins = []
@@ -90,6 +93,16 @@ before(async () => {
       }
       if (raw.includes('authenticateuserWithPassword')) {
         israfelLogins.push(JSON.parse(raw))
+        if (state.israfelLoginMode === 'gqlerror') {
+          // GraphQL syntax errors can quote the document, which holds the
+          // concatenated credentials.
+          res.end(
+            JSON.stringify({
+              errors: [{ message: `Syntax Error near "${israfelPassword}"` }],
+            })
+          )
+          return
+        }
         if (state.israfelLoginMode === 'http500') {
           res.statusCode = 500
           res.end(JSON.stringify({ errors: [{ message: 'israfel down' }] }))
@@ -115,6 +128,11 @@ before(async () => {
         )
         return
       }
+      if (state.memberInfoMode === 'http500' && raw.includes('members(')) {
+        res.statusCode = 500
+        res.end(JSON.stringify({ errors: [{ message: 'israfel down' }] }))
+        return
+      }
       received.push({ headers: req.headers, url: req.url, raw })
       res.end(JSON.stringify({ data: { stub: true } }))
     })
@@ -132,6 +150,7 @@ beforeEach(() => {
   state.contentLoginMode = 'ok'
   state.israfelLoginMode = 'ok'
   state.loginDelayMs = 0
+  state.memberInfoMode = 'ok'
   contentLogins.length = 0
   israfelLogins.length = 0
   received.length = 0
@@ -479,5 +498,64 @@ describe('member proxy when the Israfel login fails', () => {
     } finally {
       stack.close()
     }
+  })
+
+  it('does not log Israfel GraphQL errors that may quote the password', async () => {
+    const stack = await startStack()
+    state.israfelLoginMode = 'gqlerror'
+    try {
+      let res
+      const logs = await captureConsole(async () => {
+        res = await stack.post(
+          { query: '{ member(where: { firebaseId: "uid-1" }) { id } }' },
+          asMember,
+          '/member/graphql'
+        )
+      })
+      assert.equal(res.status, 500)
+      assert.ok(
+        !(await res.text()).includes(israfelPasswordMarker),
+        'Israfel password in response'
+      )
+      assert.ok(
+        !logs.includes(israfelPasswordMarker),
+        'Israfel password in logs'
+      )
+    } finally {
+      stack.close()
+    }
+  })
+})
+
+describe('member info lookup failures', () => {
+  const israfelSession = 'israfel-session-SESSMARK41'
+  const lookupError = (apiUrl) => {
+    const lookup = queryMemberInfo({
+      apiUrl,
+      sessionTokenKey: 'israfelSessionToken',
+    })
+    const res = {
+      locals: {
+        israfelSessionToken: israfelSession,
+        auth: { decodedIdToken: { uid: 'uid-1' } },
+      },
+    }
+    return new Promise((resolve) => lookup({}, res, resolve))
+  }
+  const printed = (err) =>
+    errors.helpers.printAll(err, { withStack: true, withPayload: true })
+
+  it('does not log the Israfel session token when the lookup gets HTTP 500', async () => {
+    state.memberInfoMode = 'http500'
+    const err = await lookupError(origin + '/api/graphql')
+    assert.ok(err, 'lookup should fail')
+    assert.ok(!printed(err).includes('SESSMARK41'), 'session token in logs')
+    assert.ok(printed(err).includes('500'), 'status code kept in logs')
+  })
+
+  it('does not log the Israfel session token when the lookup cannot connect', async () => {
+    const err = await lookupError(closedOrigin + '/api/graphql')
+    assert.ok(err, 'lookup should fail')
+    assert.ok(!printed(err).includes('SESSMARK41'), 'session token in logs')
   })
 })
