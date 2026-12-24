@@ -133,9 +133,19 @@ mutation {
         this.sessionTokenIssueTimestamp = Math.round(Date.now() / 1000)
       }
       return this.sessionToken
-    } catch (axiosErr) {
+    } catch (err) {
+      // `annotateAxiosError` copies the request body (credentials included)
+      // and the response into the error payload, which ends up in the logs.
+      // Keep only the status or error code for request failures.
+      const cause = err?.isAxiosError
+        ? new Error(
+            `Israfel login request failed: ${
+              err.response?.status || err.code || 'unknown error'
+            }`
+          )
+        : err
       throw errors.helpers.wrap(
-        errors.helpers.annotateAxiosError(axiosErr),
+        cause,
         'IsrafelSessionTokenManagerError',
         'Can not get access token successfully.'
       )
@@ -187,141 +197,173 @@ export function createIsrafelSessionTokenMw({
         `Error to get session token from GQL.`
       )
       next(annotatingError)
+      return
     }
 
     next()
   }
 }
 
-class ContentGQLSessionTokenManager {
-  /** @type {ContentGQLSessionTokenManager} */
-  static instance = null
+const contentLoginMutation = `
+mutation ($email: String!, $password: String!) {
+  authenticateUserWithPassword(email: $email, password: $password) {
+    ... on UserAuthenticationWithPasswordSuccess {
+      sessionToken
+    }
+    ... on UserAuthenticationWithPasswordFailure {
+      message
+    }
+  }
+}
+`
 
+// The CMS locks an account after 5 failed logins from one IP within 15
+// minutes. After the CMS rejects the credentials, stop trying for this long
+// so a wrong password cannot lock the account (at most 4 tries per 15
+// minutes from one instance; several instances sharing an IP add up).
+const rejectedLoginCooldownMs = 5 * 60 * 1000
+
+/**
+ * Build an error that carries only a message: no request config, so the
+ * credentials never reach the logs.
+ * @param {string} message
+ * @param {string} name
+ */
+const contentLoginError = (message, name) =>
+  errors.helpers.wrap(new Error(message), name, message)
+
+class ContentGQLSessionTokenManager {
   /**
-   * @constructor
+   * @param {string} apiUrl
+   * @param {() => number} [now] - current time in milliseconds
    */
-  constructor(apiUrl = 'http://localhost:3000/api/graphql') {
+  constructor(apiUrl, now = Date.now) {
     /** @type {string} */
     this.apiUrl = apiUrl
+    /** @type {() => number} */
+    this.now = now
     /** @type {string} */
     this.sessionToken = ''
     /** @type {number} */
-    this.sessionTokenIssueTimestamp = -1
-  }
-
-  // Sigleton
-  static getInstance(apiUrl) {
-    if (ContentGQLSessionTokenManager.instance === null) {
-      ContentGQLSessionTokenManager.instance =
-        new ContentGQLSessionTokenManager(apiUrl)
-    }
-    return ContentGQLSessionTokenManager.instance
+    this.sessionTokenIssuedAt = -1
+    /** @type {number} */
+    this.rejectedUntil = -1
+    /** @type {Promise<string>|null} */
+    this.pendingLogin = null
   }
 
   /**
    *  @param {string} email
    *  @param {string} password
-   *  @param {number} maxStale - Return stale session token if token's age is less than `maxStale` .unit is second.
+   *  @param {number} maxStale - Return the cached session token if its age is less than `maxStale` seconds.
    *  @return {Promise<string>} - session token
    */
   async getSessionToken(email, password, maxStale = 3600) {
-    const now = Math.round(Date.now() / 1000)
+    const now = this.now()
     if (
       this.sessionToken &&
-      now - this.sessionTokenIssueTimestamp <= maxStale
+      now - this.sessionTokenIssuedAt <= maxStale * 1000
     ) {
       return this.sessionToken
     }
-
-    const apiUrl = this.apiUrl
-    const query = `
-mutation {
-  authenticateUserWithPassword(email: "${email}", password: "${password}") {
-      ... on UserAuthenticationWithPasswordSuccess {
-        sessionToken
-      }
-
-      ... on UserAuthenticationWithPasswordFailure {
-        message
-      }
-  }
-}
-    `
-
-    try {
-      const apiRes = await axios.post(apiUrl, {
-        query,
-      })
-
-      const { data, errors: gqlErrors } = apiRes.data
-
-      if (gqlErrors) {
-        const annotatingError = errors.helpers.wrap(
-          new Error('Errors occured while requesting Content GQL.'),
-          'GraphQLError',
-          'Errors returned in `authenticateUserWithPassword` mutation',
-          {
-            gqlErrors,
-          }
-        )
-        throw annotatingError
-      }
-
-      const { sessionToken, message } = data.authenticateUserWithPassword
-
-      if (message) {
-        const annotatingError = errors.helpers.wrap(
-          new Error('Fail to pass Content GQL authentication layer.'),
-          'AuthenticationFailure',
-          `Failure message: ${message}`
-        )
-        throw annotatingError
-      }
-
-      if (sessionToken) {
-        this.sessionToken = sessionToken
-        this.sessionTokenIssueTimestamp = Math.round(Date.now() / 1000)
-      }
-      return this.sessionToken
-    } catch (axiosErr) {
-      throw errors.helpers.wrap(
-        errors.helpers.annotateAxiosError(axiosErr),
-        'ContentGQLSessionTokenManagerError',
-        'Can not get access token successfully.'
+    if (now < this.rejectedUntil) {
+      throw contentLoginError(
+        'Content GQL rejected the headless account recently; not retrying until the cool-down ends.',
+        'AuthenticationCoolDown'
       )
     }
+    // Writes that arrive together share one login request.
+    if (!this.pendingLogin) {
+      this.pendingLogin = this.login(email, password).finally(() => {
+        this.pendingLogin = null
+      })
+    }
+    return this.pendingLogin
+  }
+
+  /**
+   *  @param {string} email
+   *  @param {string} password
+   *  @return {Promise<string>} - session token
+   */
+  async login(email, password) {
+    let apiRes
+    try {
+      apiRes = await axios.post(this.apiUrl, {
+        query: contentLoginMutation,
+        variables: { email, password },
+      })
+    } catch (axiosErr) {
+      // Do not annotate the axios error: its config carries the request
+      // body, credentials included, into the logs. A transport failure or a
+      // 5xx does not count towards the CMS lockout, so no cool-down here.
+      throw contentLoginError(
+        `Can not reach Content GQL to log in: ${
+          axiosErr?.response?.status || axiosErr?.code || 'unknown error'
+        }`,
+        'ContentGQLSessionTokenManagerError'
+      )
+    }
+
+    const { data, errors: gqlErrors } = apiRes.data || {}
+    const result = data?.authenticateUserWithPassword
+    if (gqlErrors || !result?.sessionToken) {
+      this.rejectedUntil = this.now() + rejectedLoginCooldownMs
+      throw contentLoginError(
+        gqlErrors
+          ? 'Errors returned in `authenticateUserWithPassword` mutation.'
+          : `Fail to pass Content GQL authentication layer: ${
+              result?.message || 'no session token returned'
+            }`,
+        'AuthenticationFailure'
+      )
+    }
+
+    this.sessionToken = result.sessionToken
+    this.sessionTokenIssuedAt = this.now()
+    return this.sessionToken
   }
 }
 
 /**
- *  Create an express middleware to get session token from Content GQL
- *  and set the token to `res.locals.contentGQLSessionToken`.
+ *  Create an express middleware that logs in to Content GQL with the
+ *  headless account and sets the session token to
+ *  `res.locals[sessionTokenKey.content]`, only for requests the GraphQL
+ *  proxy's write gate admitted with the internal API key
+ *  (`res.locals.isInternalWrite`). Every other request is left untouched,
+ *  so public reads never see unpublished content.
  *  @param {Object} opts
  *  @param {string} opts.apiUrl
  *  @param {Object} opts.headlessAccount
  *  @param {string} opts.headlessAccount.email
  *  @param {string} opts.headlessAccount.password
+ *  @param {() => number} [opts.now] - current time in milliseconds
  *  @return {express.RequestHandler} express middleware
  */
 export function createContentGQLSessionTokenMw({
   apiUrl,
   headlessAccount: { email, password },
+  now,
 }) {
-  const tokenManager = ContentGQLSessionTokenManager.getInstance(apiUrl)
+  const tokenManager = new ContentGQLSessionTokenManager(apiUrl, now)
   return async (req, res, next) => {
-    try {
-      const key = sessionTokenKey.member
-      const sessionToken = await tokenManager.getSessionToken(email, password)
-      res.locals[key] = sessionToken
-    } catch (err) {
-      const annotatingError = errors.helpers.wrap(
-        err,
-        'ContentGQLSessionTokenMwError',
-        `Error to get session token from GQL.`
-      )
-      next(annotatingError)
+    if (!res.locals.isInternalWrite) {
+      next()
+      return
     }
-
+    try {
+      const sessionToken = await tokenManager.getSessionToken(email, password)
+      res.locals[sessionTokenKey.content] = sessionToken
+    } catch (err) {
+      next(
+        errors.helpers.wrap(
+          err,
+          'ContentGQLSessionTokenMwError',
+          'Error to get session token from Content GQL.'
+        )
+      )
+      return
+    }
     next()
   }
 }
