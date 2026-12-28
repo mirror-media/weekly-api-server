@@ -436,6 +436,36 @@ describe('content login cool-down expiry', () => {
     assert.equal(contentLogins.length, 2)
   })
 
+  it('gives up on a login that does not answer, then logs in again', async () => {
+    const mw = createContentGQLSessionTokenMw({
+      apiUrl: origin + '/api/graphql',
+      headlessAccount: { email, password },
+      loginTimeoutMs: 100,
+    })
+    const run = () =>
+      new Promise((resolve) => {
+        const res = { locals: { isInternalWrite: true } }
+        mw({}, res, (err) => resolve({ err, res }))
+      })
+    state.loginDelayMs = 1000
+    const started = Date.now()
+    const logs = await captureConsole(async () => {
+      const { err } = await run()
+      assert.ok(err, 'a hung login must fail')
+      console.error(
+        errors.helpers.printAll(err, { withStack: false, withPayload: true })
+      )
+    })
+    assert.ok(Date.now() - started < 900, 'did not wait for the hung login')
+    assert.ok(!logs.includes(passwordMarker), 'password in logs')
+    // a timeout is transient: no cool-down, the next write logs in again
+    state.loginDelayMs = 0
+    const { err, res } = await run()
+    assert.equal(err, undefined)
+    assert.equal(res.locals.contentGQLSessionToken, contentSessionToken)
+    assert.equal(contentLogins.length, 2)
+  })
+
   it('does nothing for requests the gate did not mark as internal writes', async () => {
     const mw = createContentGQLSessionTokenMw({
       apiUrl: origin + '/api/graphql',

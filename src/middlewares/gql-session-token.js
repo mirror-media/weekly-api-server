@@ -222,6 +222,10 @@ mutation ($email: String!, $password: String!) {
 // minutes from one instance; several instances sharing an IP add up).
 const rejectedLoginCooldownMs = 5 * 60 * 1000
 
+// Writes that arrive while a login is in flight wait for it, so a login
+// that never answers must not hold them forever.
+const defaultLoginTimeoutMs = 10 * 1000
+
 /**
  * Build an error that carries only a message: no request config, so the
  * credentials never reach the logs.
@@ -235,12 +239,15 @@ class ContentGQLSessionTokenManager {
   /**
    * @param {string} apiUrl
    * @param {() => number} [now] - current time in milliseconds
+   * @param {number} [loginTimeoutMs] - give up on a login after this long
    */
-  constructor(apiUrl, now = Date.now) {
+  constructor(apiUrl, now = Date.now, loginTimeoutMs = defaultLoginTimeoutMs) {
     /** @type {string} */
     this.apiUrl = apiUrl
     /** @type {() => number} */
     this.now = now
+    /** @type {number} */
+    this.loginTimeoutMs = loginTimeoutMs
     /** @type {string} */
     this.sessionToken = ''
     /** @type {number} */
@@ -288,14 +295,16 @@ class ContentGQLSessionTokenManager {
   async login(email, password) {
     let apiRes
     try {
-      apiRes = await axios.post(this.apiUrl, {
-        query: contentLoginMutation,
-        variables: { email, password },
-      })
+      apiRes = await axios.post(
+        this.apiUrl,
+        { query: contentLoginMutation, variables: { email, password } },
+        { timeout: this.loginTimeoutMs }
+      )
     } catch (axiosErr) {
       // Do not annotate the axios error: its config carries the request
-      // body, credentials included, into the logs. A transport failure or a
-      // 5xx does not count towards the CMS lockout, so no cool-down here.
+      // body, credentials included, into the logs. A transport failure, a
+      // timeout or a 5xx does not count towards the CMS lockout, so no
+      // cool-down here.
       throw contentLoginError(
         `Can not reach Content GQL to log in: ${
           axiosErr?.response?.status || axiosErr?.code || 'unknown error'
@@ -337,14 +346,20 @@ class ContentGQLSessionTokenManager {
  *  @param {string} opts.headlessAccount.email
  *  @param {string} opts.headlessAccount.password
  *  @param {() => number} [opts.now] - current time in milliseconds
+ *  @param {number} [opts.loginTimeoutMs] - give up on a login after this long
  *  @return {express.RequestHandler} express middleware
  */
 export function createContentGQLSessionTokenMw({
   apiUrl,
   headlessAccount: { email, password },
   now,
+  loginTimeoutMs,
 }) {
-  const tokenManager = new ContentGQLSessionTokenManager(apiUrl, now)
+  const tokenManager = new ContentGQLSessionTokenManager(
+    apiUrl,
+    now,
+    loginTimeoutMs
+  )
   return async (req, res, next) => {
     if (!res.locals.isInternalWrite) {
       next()
