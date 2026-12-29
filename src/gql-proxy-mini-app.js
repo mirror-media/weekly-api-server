@@ -17,6 +17,8 @@ import { createProxyMiddleware } from 'http-proxy-middleware'
  *  @param {string} opts.proxyOrigin
  *  @param {'/content/graphql'|'/member/graphql'} opts.proxyPath
  *  @param {string} [opts.sessionTokenKey]
+ *  @param {express.RequestHandler} [opts.sessionTokenMw] - runs after the
+ *  write gate, before proxying; sets `res.locals[sessionTokenKey]`
  *  @returns {express.Router}
  */
 /**
@@ -95,6 +97,7 @@ export function createGraphQLProxy({
   proxyOrigin,
   proxyPath,
   sessionTokenKey,
+  sessionTokenMw,
   bypassAuthorization = false,
   internalApiKey = '',
   allowAuthenticatedMutations = false,
@@ -160,6 +163,9 @@ export function createGraphQLProxy({
         presentedKey &&
         timingSafeEqualStr(presentedKey, internalApiKey)
       ) {
+        // Read by `sessionTokenMw`: only writes admitted by the internal
+        // key may carry the CMS headless-account session.
+        res.locals.isInternalWrite = true
         next()
         return
       }
@@ -167,6 +173,16 @@ export function createGraphQLProxy({
         status: 'error',
         error: 'Mutations require authentication or a valid internal API key.',
       })
+    },
+
+    // attach a backend session when the caller supplied one
+    /** @type {express.RequestHandler} */
+    (req, res, next) => {
+      if (sessionTokenMw) {
+        sessionTokenMw(req, res, next)
+        return
+      }
+      next()
     },
 
     // proxy request to API GraphQL endpoint
@@ -194,8 +210,10 @@ export function createGraphQLProxy({
         // it, so it cannot end up in upstream logs or error payloads.
         proxyReq.removeHeader('X-Internal-Api-Key')
 
-        if (sessionTokenKey) {
-          const sessionToken = res.locals[sessionTokenKey]
+        // Only requests that actually obtained a session carry it; others
+        // keep their own headers instead of `keystonejs-session=undefined`.
+        const sessionToken = sessionTokenKey && res.locals[sessionTokenKey]
+        if (sessionToken) {
           // remove Authorization header to prevent authenication fail on gql side
           proxyReq.removeHeader('Authorization')
           proxyReq.setHeader('Cookie', `keystonejs-session=${sessionToken}`)

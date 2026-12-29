@@ -51,7 +51,7 @@ export function createApp({
   corsAllowOrigin = [],
   youtubeProxyOrigin,
   israfelHeadlessAccount,
-  contentGQLHeadlessAccount, // eslint-disable-line no-unused-vars
+  contentGQLHeadlessAccount,
   bypassAuthorization = false,
   internalApiKey = '',
 }) {
@@ -164,6 +164,14 @@ export function createApp({
       jwtSecret,
       proxyOrigin: weeklyProxyOrigin,
       proxyPath: '/content/graphql',
+      // Internal writers (data-services) present the internal key; their
+      // writes reach Content GQL logged in as the headless account instead
+      // of anonymously. Reads and public requests never get this session.
+      sessionTokenKey: sessionTokenKey.content,
+      sessionTokenMw: middlewareCreator.createContentGQLSessionTokenMw({
+        apiUrl: weeklyProxyOrigin + '/api/graphql',
+        headlessAccount: contentGQLHeadlessAccount,
+      }),
       bypassAuthorization,
       internalApiKey,
     })

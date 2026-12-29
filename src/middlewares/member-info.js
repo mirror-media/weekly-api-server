@@ -48,8 +48,15 @@ export function queryMemberInfo(opts) {
         }
       )
     } catch (axiosErr) {
+      // `annotateAxiosError` copies the request headers (the Israfel session
+      // cookie) and the response into the error payload, which ends up in
+      // the logs. Keep only the status or error code.
       const annotatingError = errors.helpers.wrap(
-        errors.helpers.annotateAxiosError(axiosErr),
+        new Error(
+          `Member info request failed: ${
+            axiosErr?.response?.status || axiosErr?.code || 'unknown error'
+          }`
+        ),
         'MemberInfoError',
         'Error to request GQL server'
       )
